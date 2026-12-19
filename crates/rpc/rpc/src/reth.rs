@@ -87,12 +87,23 @@ where
     }
 
     fn try_balance_changes_in_block(&self, block_id: BlockId) -> EthResult<AddressMap<U256>> {
-        let Some(block_number) = self.provider().block_number_for_id(block_id)? else {
+        // Resolve the block once, so every read below refers to the same block.
+        let Some(block_hash) = self.provider().block_hash_for_id(block_id)? else {
+            return Err(EthApiError::HeaderNotFound(block_id))
+        };
+        let Some(block_number) = self.provider().block_number(block_hash)? else {
             return Err(EthApiError::HeaderNotFound(block_id))
         };
 
-        let state = self.provider().state_by_block_id(block_id)?;
+        let state = self.provider().state_by_block_hash(block_hash)?;
         let accounts_before = self.provider().account_block_changeset(block_number)?;
+
+        // The changeset is read by number from the canonical chain, so it only belongs to the
+        // requested block if that block is still canonical after the reads above.
+        if self.provider().block_hash(block_number)? != Some(block_hash) {
+            return Err(EthApiError::HeaderNotFound(block_id))
+        }
+
         let hash_map = accounts_before.iter().try_fold(
             AddressMap::default(),
             |mut hash_map, account_before| -> RethResult<_> {
@@ -161,28 +172,40 @@ where
         block_count: u64,
         cancel: &CancelOnDrop,
     ) -> EthResult<Option<ExecutionOutcome<N::Receipt>>> {
-        let Some(start_block) = self.provider().block_number_for_id(block_id)? else {
+        // Load the first block by hash so a requested hash is honored and the parent state below
+        // belongs to the same fork.
+        let Some(start_hash) = self.provider().block_hash_for_id(block_id)? else {
             return Ok(None)
         };
+        let Some(start) = self
+            .provider()
+            .sealed_block_with_senders(start_hash.into(), TransactionVariant::WithHash)?
+        else {
+            return Ok(None)
+        };
+        let start_block = start.number();
 
         if start_block == 0 {
             return Ok(Some(ExecutionOutcome::default()))
         }
 
-        let state_provider = self.provider().history_by_block_number(start_block - 1)?;
+        let state_provider = self.provider().history_by_block_hash(start.parent_hash())?;
         let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
 
         let mut blocks = Vec::with_capacity(block_count as usize);
-        for block_number in start_block..start_block + block_count {
+        blocks.push(start);
+        for block_number in start_block + 1..start_block + block_count {
             let Some(block) = self
                 .provider()
                 .sealed_block_with_senders(block_number.into(), TransactionVariant::WithHash)?
             else {
-                if block_number == start_block {
-                    return Ok(None)
-                }
                 break;
             };
+            // Stop at a block that does not extend the previous one, e.g. after a reorg, so the
+            // outcome never mixes blocks from different forks.
+            if blocks.last().is_some_and(|parent| parent.hash() != block.parent_hash()) {
+                break;
+            }
             blocks.push(block);
         }
 
@@ -451,7 +474,7 @@ mod tests {
     use super::*;
     use alloy_consensus::{constants::ETH_TO_WEI, Block, Header};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, B256};
     use evm2::evm::AccountInfo;
     use reth_chainspec::ChainSpecBuilder;
     use reth_db_common::init::init_genesis;
@@ -592,5 +615,42 @@ mod tests {
             api.try_block_execution_outcome(2.into(), 1, &cancel),
             Err(EthApiError::InternalEthError)
         ));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn block_execution_outcome_stops_at_fork() {
+        let provider = MockEthProvider::default();
+        let first = Header { number: 1, ..Default::default() };
+        // Block 2 was read after a reorg and does not extend block 1.
+        let other_fork =
+            Header { number: 2, parent_hash: B256::with_last_byte(0xff), ..Default::default() };
+        for header in [first.clone(), other_fork] {
+            provider.add_block(header.hash_slow(), Block { header, body: Default::default() });
+        }
+        let api = RethApi::new(
+            provider,
+            EthEvmConfig::mainnet(),
+            BlockingTaskGuard::new(1),
+            Runtime::test(),
+        );
+
+        let outcome =
+            api.block_execution_outcome(1.into(), Some(U64::from(2))).await.unwrap().unwrap();
+        assert_eq!(outcome.first_block(), 1);
+        assert_eq!(outcome.len(), 1);
+
+        // A requested hash is honored, not only its number.
+        let by_hash = api
+            .block_execution_outcome(BlockId::hash(first.hash_slow()), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_hash.first_block(), 1);
+        assert_eq!(
+            api.block_execution_outcome(BlockId::hash(B256::with_last_byte(1)), None)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }
